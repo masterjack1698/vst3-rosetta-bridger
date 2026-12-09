@@ -251,9 +251,13 @@ bool HelperClient::processBlock(ProcessData& data,
 
     std::unique_lock<std::mutex> lk(ioMtx_, std::try_to_lock);
     if (!lk.owns_lock())
-        return false; // un'operazione di stato è in corso: questo blocco sarà silenzio
+        return false; // un'operazione di stato o riavvio è in corso: questo blocco sarà silenzio
 
     if (!ready_.load() || sockFd_ < 0 || !shmBase_ || data.numSamples <= 0 || data.numSamples > maxSamples_)
+        return false;
+
+    auto* shdr = reinterpret_cast<bridge_ipc::ShmHeader*>(shmBase_);
+    if (shdr->magic != bridge_ipc::kShmMagic || shdr->maxEvents == 0 || shdr->maxParams == 0)
         return false;
 
     // 1) input audio dalla DAW alla shared memory
@@ -272,59 +276,69 @@ bool HelperClient::processBlock(ProcessData& data,
             std::memset(dst, 0, sizeof(float) * static_cast<size_t>(data.numSamples));
     }
 
-    // 2) frame = header + ProcessReq + eventi + parametri, in un solo invio
-    bridge_ipc::ProcessReq req {};
-    req.numSamples = data.numSamples;
-    req.numEvents = static_cast<int32_t>(events.size());
-    req.numParams = static_cast<int32_t>(params.size());
+    // 2) eventi, parametri e contesto direttamente in shared memory (zero syscall su socket)
+    const uint32_t maxEv = shdr->maxEvents;
+    const uint32_t maxPrm = shdr->maxParams;
+    const uint32_t numEvents = std::min<uint32_t>(static_cast<uint32_t>(events.size()), maxEv);
+    const uint32_t numParams = std::min<uint32_t>(static_cast<uint32_t>(params.size()), maxPrm);
+
+    auto* shmEv = bridge_ipc::shmEventsPtr(shmBase_, inCh_, outCh_, maxSamples_);
+    auto* shmPrm = bridge_ipc::shmParamsPtr(shmBase_, inCh_, outCh_, maxSamples_, maxEv);
+
+    if (numEvents > 0)
+        std::memcpy(shmEv, events.data(), static_cast<size_t>(numEvents) * sizeof(bridge_ipc::ProcessEvent));
+    if (numParams > 0)
+        std::memcpy(shmPrm, params.data(), static_cast<size_t>(numParams) * sizeof(bridge_ipc::ProcessParam));
+
+    shdr->numSamples = data.numSamples;
+    shdr->numEvents = static_cast<int32_t>(numEvents);
+    shdr->numParams = static_cast<int32_t>(numParams);
     if (data.processContext)
     {
-        req.projectTimeSamples = static_cast<double>(data.processContext->projectTimeSamples);
-        req.projectTimeMusic = data.processContext->projectTimeMusic;
-        req.tempo = (data.processContext->state & ProcessContext::kTempoValid) ? data.processContext->tempo : 120.0;
-        req.contextState = data.processContext->state;
+        shdr->projectTimeSamples = static_cast<double>(data.processContext->projectTimeSamples);
+        shdr->projectTimeMusic = data.processContext->projectTimeMusic;
+        shdr->tempo = (data.processContext->state & ProcessContext::kTempoValid) ? data.processContext->tempo : 120.0;
+        shdr->contextState = data.processContext->state;
     }
     else
     {
-        req.tempo = 120.0;
-        req.contextState = ProcessContext::kPlaying | ProcessContext::kTempoValid;
+        shdr->projectTimeSamples = 0.0;
+        shdr->projectTimeMusic = 0.0;
+        shdr->tempo = 120.0;
+        shdr->contextState = ProcessContext::kPlaying | ProcessContext::kTempoValid;
     }
 
-    const size_t evBytes = events.size() * sizeof(bridge_ipc::ProcessEvent);
-    const size_t prmBytes = params.size() * sizeof(bridge_ipc::ProcessParam);
-    const size_t payloadBytes = sizeof(req) + evBytes + prmBytes;
-    txBuf_.resize(sizeof(bridge_ipc::FrameHeader) + payloadBytes); // capacità riservata in doHello
-    bridge_ipc::FrameHeader fh { static_cast<uint32_t>(bridge_ipc::MsgType::Process),
-                                 static_cast<uint32_t>(payloadBytes) };
-    uint8_t* w = txBuf_.data();
-    std::memcpy(w, &fh, sizeof(fh));
-    w += sizeof(fh);
-    std::memcpy(w, &req, sizeof(req));
-    w += sizeof(req);
-    if (evBytes > 0)
-    {
-        std::memcpy(w, events.data(), evBytes);
-        w += evBytes;
-    }
-    if (prmBytes > 0)
-        std::memcpy(w, params.data(), prmBytes);
+    shdr->processOk = 0;
+    shdr->processResult = -1;
+    shdr->outSilenceFlags = 0;
 
-    if (!bridge_ipc::writeExact(sockFd_, txBuf_.data(), txBuf_.size()))
+    const uint32_t targetSeq = shdr->reqSeq.fetch_add(1, std::memory_order_release) + 1;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    int spins = 0;
+    while (shdr->ackSeq.load(std::memory_order_acquire) != targetSeq)
     {
-        breakLocked();
-        return false;
+        if (++spins < 2000)
+        {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield");
+#endif
+        }
+        else
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                breakLocked();
+                return false;
+            }
+            std::this_thread::yield();
+        }
     }
 
-    bridge_ipc::FrameHeader hdr {};
-    bridge_ipc::ProcessAck ack {};
-    if (!bridge_ipc::recvHeader(sockFd_, hdr) ||
-        static_cast<bridge_ipc::MsgType>(hdr.type) != bridge_ipc::MsgType::ProcessAck ||
-        hdr.payload != sizeof(ack) || !bridge_ipc::readExact(sockFd_, &ack, sizeof(ack)))
-    {
-        breakLocked();
-        return false;
-    }
-    if (ack.ok == 0)
+    shdr->blockCounter.fetch_add(1, std::memory_order_relaxed);
+    if (shdr->processOk == 0)
         return false;
 
     // 3) output audio dalla shared memory ai buffer della DAW
@@ -338,7 +352,7 @@ bool HelperClient::processBlock(ProcessData& data,
         if (dst && src)
             std::memcpy(dst, src, sizeof(float) * static_cast<size_t>(data.numSamples));
     }
-    outSilenceFlags = ack.outSilenceFlags;
+    outSilenceFlags = shdr->outSilenceFlags;
     return true;
 }
 
@@ -681,12 +695,15 @@ bool HelperClient::doHello(const Setup& s)
 
     applyPendingState(); // prima dell'attivazione, come farebbe un host
 
+    constexpr uint32_t kDefaultMaxEvents = 1024;
+    constexpr uint32_t kDefaultMaxParams = 8192;
+
     const uint32_t id = ++gSeq;
     char shmBuf[32];
     std::snprintf(shmBuf, sizeof(shmBuf), "/v3b_%d_%u", static_cast<int>(::getpid()), id);
 
-    const size_t totalFloats = static_cast<size_t>(inCh_ + outCh_) * static_cast<size_t>(s.maxSamples);
-    const size_t size = sizeof(bridge_ipc::ShmHeader) + totalFloats * sizeof(float);
+    const size_t size = bridge_ipc::shmTotalBytes(inCh_, outCh_, s.maxSamples,
+                                                  kDefaultMaxEvents, kDefaultMaxParams);
 
     const int shmFd = ::shm_open(shmBuf, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (shmFd < 0)
@@ -716,7 +733,11 @@ bool HelperClient::doHello(const Setup& s)
     shdr->maxSamplesPerBlock = s.maxSamples;
     shdr->numInChannels = inCh_;
     shdr->numOutChannels = outCh_;
-    shdr->blockCounter.store(0);
+    shdr->blockCounter.store(0, std::memory_order_relaxed);
+    shdr->reqSeq.store(0, std::memory_order_relaxed);
+    shdr->ackSeq.store(0, std::memory_order_relaxed);
+    shdr->maxEvents = kDefaultMaxEvents;
+    shdr->maxParams = kDefaultMaxParams;
 
     bridge_ipc::HelloReq hello {};
     hello.sampleRate = s.sampleRate;
@@ -756,8 +777,6 @@ bool HelperClient::doHello(const Setup& s)
         shmBase_ = base;
         shmSize_ = size;
         maxSamples_ = s.maxSamples;
-        txBuf_.reserve(sizeof(bridge_ipc::FrameHeader) + sizeof(bridge_ipc::ProcessReq) +
-                       1024 * sizeof(bridge_ipc::ProcessEvent) + 8192 * sizeof(bridge_ipc::ProcessParam));
         setSockTimeouts(sockFd_, kProcessTimeoutMs, kProcessTimeoutMs);
         ready_.store(true, std::memory_order_release);
     }

@@ -26,9 +26,12 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#include <pthread/qos.h>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -50,28 +53,42 @@ public:
         outCh_ = std::max<int32_t>(0, outCh);
         maxSamples_ = maxSamples;
 
-        const size_t totalFloats = static_cast<size_t>(inCh_ + outCh_) * static_cast<size_t>(maxSamples_);
-        size_ = sizeof(ShmHeader) + totalFloats * sizeof(float);
-
         fd_ = ::shm_open(name, O_RDWR, 0600);
         if (fd_ < 0) {
             err = std::string("shm_open fallita: ") + std::strerror(errno);
             return false;
         }
 
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(ShmHeader))) {
+            err = "fstat shm fallita o dimensione non valida";
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        size_ = static_cast<size_t>(st.st_size);
+
         void* ptr = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (ptr == MAP_FAILED) {
             err = std::string("mmap fallita: ") + std::strerror(errno);
             ::close(fd_);
             fd_ = -1;
+            size_ = 0;
             return false;
         }
 
         name_ = name;
         base_ = static_cast<uint8_t*>(ptr);
-        auto* hdr = reinterpret_cast<ShmHeader*>(base_);
-        if (hdr->magic != kShmMagic || hdr->maxSamplesPerBlock < maxSamples_) {
+        auto* hdr = header();
+        if (!hdr || hdr->magic != kShmMagic || hdr->maxSamplesPerBlock < maxSamples_) {
             err = "header shm non valido o troppo piccolo";
+            close();
+            return false;
+        }
+
+        const size_t minExpected = shmTotalBytes(inCh_, outCh_, maxSamples_, hdr->maxEvents, hdr->maxParams);
+        if (size_ < minExpected) {
+            err = "dimensione shm inferiore a quella attesa";
             close();
             return false;
         }
@@ -102,6 +119,27 @@ public:
         inPtrs_.clear();
         outPtrs_.clear();
         name_.clear();
+        inCh_ = 0;
+        outCh_ = 0;
+        maxSamples_ = 0;
+    }
+
+    bool isAttached() const { return base_ != nullptr && base_ != MAP_FAILED; }
+
+    ShmHeader* header() {
+        return base_ ? reinterpret_cast<ShmHeader*>(base_) : nullptr;
+    }
+
+    const ProcessEvent* eventsPtr() const {
+        auto* hdr = const_cast<ShmAudioBuffer*>(this)->header();
+        if (!base_ || !hdr) return nullptr;
+        return shmEventsPtr(base_, inCh_, outCh_, maxSamples_);
+    }
+
+    const ProcessParam* paramsPtr() const {
+        auto* hdr = const_cast<ShmAudioBuffer*>(this)->header();
+        if (!base_ || !hdr) return nullptr;
+        return shmParamsPtr(base_, inCh_, outCh_, maxSamples_, hdr->maxEvents);
     }
 
     float* inChannel(int32_t c) {
@@ -177,13 +215,24 @@ void handleClient(int clientFd, PluginSession& session) {
     bool processing = false;
     double helloSampleRate = 48000.0;
 
+    std::atomic<bool> rtRun { false };
+    std::thread rtThread;
+
     IPtr<EventList> inEvents = owned(new EventList(64));
     IPtr<EventList> outEvents = owned(new EventList(64));
     IPtr<ParameterChanges> inParams = owned(new ParameterChanges(32));
     IPtr<ParameterChanges> outParams = owned(new ParameterChanges(32));
     ProcessContext ctx {};
 
+    auto stopRtThread = [&]() {
+        rtRun.store(false, std::memory_order_release);
+        if (rtThread.joinable()) {
+            rtThread.join();
+        }
+    };
+
     auto teardownAudio = [&]() {
+        stopRtThread();
         if (proc && processing) {
             proc->setProcessing(false);
             processing = false;
@@ -196,16 +245,149 @@ void handleClient(int clientFd, PluginSession& session) {
         shm.close();
     };
 
+    auto startRtThread = [&]() {
+        stopRtThread();
+        ShmHeader* shdr = shm.header();
+        if (!proc || !procPrepared || !shdr)
+            return;
+
+        rtRun.store(true, std::memory_order_release);
+        rtThread = std::thread([&]() {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            ShmHeader* h = shm.header();
+            if (!h)
+                return;
+
+            uint32_t lastSeq = h->reqSeq.load(std::memory_order_acquire);
+            while (rtRun.load(std::memory_order_acquire)) {
+                const uint32_t curSeq = h->reqSeq.load(std::memory_order_acquire);
+                if (curSeq == lastSeq) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                lastSeq = curSeq;
+
+                const int32_t numSamples = h->numSamples;
+                const uint32_t evCount = std::min<uint32_t>(
+                    static_cast<uint32_t>(std::max<int32_t>(0, h->numEvents)), h->maxEvents);
+                const uint32_t prmCount = std::min<uint32_t>(
+                    static_cast<uint32_t>(std::max<int32_t>(0, h->numParams)), h->maxParams);
+
+                if (numSamples <= 0 || numSamples > h->maxSamplesPerBlock) {
+                    h->processOk = 0;
+                    h->processResult = -1;
+                    h->outSilenceFlags = 0;
+                    h->ackSeq.store(curSeq, std::memory_order_release);
+                    continue;
+                }
+
+                const ProcessEvent* evPtr = shm.eventsPtr();
+                const ProcessParam* prmPtr = shm.paramsPtr();
+
+                inEvents->clear();
+                if (evPtr) {
+                    for (uint32_t i = 0; i < evCount; ++i) {
+                        const ProcessEvent& pe = evPtr[i];
+                        Event e {};
+                        e.busIndex = pe.busIndex;
+                        e.sampleOffset = pe.sampleOffset;
+                        e.flags = Event::kIsLive;
+                        if (pe.type == 1) {
+                            e.type = Event::kNoteOnEvent;
+                            e.noteOn.channel = pe.channel;
+                            e.noteOn.pitch = pe.pitch;
+                            e.noteOn.velocity = pe.velocity;
+                            e.noteOn.tuning = pe.tuning;
+                            e.noteOn.length = 0;
+                            e.noteOn.noteId = pe.noteId;
+                        } else if (pe.type == 2) {
+                            e.type = Event::kNoteOffEvent;
+                            e.noteOff.channel = pe.channel;
+                            e.noteOff.pitch = pe.pitch;
+                            e.noteOff.velocity = pe.velocity;
+                            e.noteOff.tuning = pe.tuning;
+                            e.noteOff.noteId = pe.noteId;
+                        } else {
+                            continue;
+                        }
+                        inEvents->addEvent(e);
+                    }
+                }
+
+                inParams->clearQueue();
+                if (prmPtr) {
+                    for (uint32_t i = 0; i < prmCount; ++i) {
+                        const ProcessParam& pp = prmPtr[i];
+                        int32 index = 0;
+                        IParamValueQueue* q = inParams->addParameterData(pp.paramId, index);
+                        if (q) {
+                            int32 ptIdx = 0;
+                            q->addPoint(pp.sampleOffset, pp.valueNormalized, ptIdx);
+                        }
+                    }
+                }
+
+                ctx.sampleRate = helloSampleRate;
+                ctx.tempo = h->tempo > 0 ? h->tempo : 120.0;
+                ctx.timeSigNumerator = 4;
+                ctx.timeSigDenominator = 4;
+                ctx.projectTimeSamples = static_cast<TSamples>(h->projectTimeSamples);
+                ctx.projectTimeMusic = h->projectTimeMusic;
+                ctx.state = h->contextState ? h->contextState
+                                            : (ProcessContext::kPlaying | ProcessContext::kTempoValid |
+                                               ProcessContext::kTimeSigValid | ProcessContext::kProjectTimeMusicValid);
+
+                procData.numSamples = numSamples;
+                procData.processMode = kRealtime;
+                procData.symbolicSampleSize = kSample32;
+                procData.inputEvents = inEvents;
+                procData.outputEvents = outEvents;
+                procData.inputParameterChanges = inParams;
+                procData.outputParameterChanges = outParams;
+                procData.processContext = &ctx;
+
+                for (int32 b = 0; b < procData.numOutputs; ++b) {
+                    AudioBusBuffers& ob = procData.outputs[b];
+                    ob.silenceFlags = 0;
+                    for (int32 c = 0; c < ob.numChannels; ++c) {
+                        if (ob.channelBuffers32 && ob.channelBuffers32[c]) {
+                            std::memset(ob.channelBuffers32[c], 0,
+                                        sizeof(float) * static_cast<size_t>(numSamples));
+                        }
+                    }
+                }
+
+                const tresult pr = proc->process(procData);
+                outEvents->clear();
+                outParams->clearQueue();
+                inParams->clearQueue();
+
+                h->processOk = 1;
+                h->processResult = static_cast<int32>(pr);
+                h->outSilenceFlags = (procData.numOutputs > 0 && procData.outputs) ? procData.outputs[0].silenceFlags : 0;
+                h->ackSeq.store(curSeq, std::memory_order_release);
+            }
+        });
+    };
+
+    std::vector<uint8_t> payloadBuf;
+    payloadBuf.reserve(65536);
+
     for (;;) {
         FrameHeader hdr {};
         if (!recvHeader(clientFd, hdr)) {
             break;
         }
 
-        std::vector<uint8_t> payload(hdr.payload);
-        if (hdr.payload > 0 && !readExact(clientFd, payload.data(), hdr.payload)) {
+        if (hdr.payload > 256u * 1024u * 1024u) {
             break;
         }
+        payloadBuf.resize(hdr.payload);
+        if (hdr.payload > 0 && !readExact(clientFd, payloadBuf.data(), hdr.payload)) {
+            break;
+        }
+        const uint8_t* payloadData = payloadBuf.empty() ? nullptr : payloadBuf.data();
+        const size_t payloadSize = payloadBuf.size();
 
         const auto msg = static_cast<MsgType>(hdr.type);
         if (msg == MsgType::Hello) {
@@ -215,7 +397,7 @@ void handleClient(int clientFd, PluginSession& session) {
                 continue;
             }
             HelloReq req {};
-            std::memcpy(&req, payload.data(), sizeof(req));
+            std::memcpy(&req, payloadData, sizeof(req));
             helloSampleRate = req.sampleRate > 0.0 ? req.sampleRate : 48000.0;
             teardownAudio();
 
@@ -260,6 +442,7 @@ void handleClient(int clientFd, PluginSession& session) {
                         procData.setChannelBuffer(kOutput, b, c, shm.outChannel(curOut++));
                     }
                 }
+                startRtThread();
             }
 
             HelloAck ack {};
@@ -280,14 +463,14 @@ void handleClient(int clientFd, PluginSession& session) {
             }
             sendFrame(clientFd, MsgType::GetStateResp, resp.data(), totalLen);
         } else if (msg == MsgType::SetState) {
-            const bool ok = writeStateToComponent(session.component, session.controller, payload.data(), payload.size());
+            const bool ok = writeStateToComponent(session.component, session.controller, payloadData, payloadSize);
             const uint32_t okFlag = ok ? 1u : 0u;
             sendFrame(clientFd, MsgType::SetStateAck, &okFlag, sizeof(okFlag));
         } else if (msg == MsgType::GuiOpen) {
             GuiOpenAck ack { 0, 0, 0, 0 };
-            if (payload.size() >= sizeof(GuiOpenReq) && session.controller) {
+            if (payloadSize >= sizeof(GuiOpenReq) && session.controller) {
                 GuiOpenReq req {};
-                std::memcpy(&req, payload.data(), sizeof(req));
+                std::memcpy(&req, payloadData, sizeof(req));
                 req.title[sizeof(req.title) - 1] = '\0';
                 bridge_gui::WindowState st {};
                 if (guiWin.open(session.controller.get(), req.preferredWidth, req.preferredHeight, req.title, st)) {
@@ -304,9 +487,9 @@ void handleClient(int clientFd, PluginSession& session) {
             sendFrame(clientFd, MsgType::GuiCloseAck, &ack, sizeof(ack));
         } else if (msg == MsgType::GuiResize) {
             GuiResizeAck ack { 0, 0, 0 };
-            if (payload.size() >= sizeof(GuiResizeReq)) {
+            if (payloadSize >= sizeof(GuiResizeReq)) {
                 GuiResizeReq req {};
-                std::memcpy(&req, payload.data(), sizeof(req));
+                std::memcpy(&req, payloadData, sizeof(req));
                 bridge_gui::WindowState st {};
                 if (guiWin.resize(req.width, req.height, st)) {
                     ack.ok = 1;
@@ -315,106 +498,6 @@ void handleClient(int clientFd, PluginSession& session) {
                 }
             }
             sendFrame(clientFd, MsgType::GuiResizeAck, &ack, sizeof(ack));
-        } else if (msg == MsgType::Process) {
-            ProcessAck ack { 0, -1, 0 };
-            if (!proc || !procPrepared || hdr.payload < sizeof(ProcessReq)) {
-                sendFrame(clientFd, MsgType::ProcessAck, &ack, sizeof(ack));
-                continue;
-            }
-
-            ProcessReq preq {};
-            std::memcpy(&preq, payload.data(), sizeof(preq));
-            const size_t expectedSize =
-                sizeof(ProcessReq) +
-                static_cast<size_t>(preq.numEvents) * sizeof(ProcessEvent) +
-                static_cast<size_t>(preq.numParams) * sizeof(ProcessParam);
-
-            if (payload.size() < expectedSize) {
-                sendFrame(clientFd, MsgType::ProcessAck, &ack, sizeof(ack));
-                continue;
-            }
-
-            const auto* evPtr = reinterpret_cast<const ProcessEvent*>(payload.data() + sizeof(ProcessReq));
-            const auto* prmPtr = reinterpret_cast<const ProcessParam*>(
-                reinterpret_cast<const uint8_t*>(evPtr) + static_cast<size_t>(preq.numEvents) * sizeof(ProcessEvent));
-
-            inEvents->clear();
-            for (int32 i = 0; i < preq.numEvents; ++i) {
-                const ProcessEvent& pe = evPtr[i];
-                Event e {};
-                e.busIndex = pe.busIndex;
-                e.sampleOffset = pe.sampleOffset;
-                e.flags = Event::kIsLive;
-                if (pe.type == 1) {
-                    e.type = Event::kNoteOnEvent;
-                    e.noteOn.channel = pe.channel;
-                    e.noteOn.pitch = pe.pitch;
-                    e.noteOn.velocity = pe.velocity;
-                    e.noteOn.tuning = pe.tuning;
-                    e.noteOn.length = 0;
-                    e.noteOn.noteId = pe.noteId;
-                } else if (pe.type == 2) {
-                    e.type = Event::kNoteOffEvent;
-                    e.noteOff.channel = pe.channel;
-                    e.noteOff.pitch = pe.pitch;
-                    e.noteOff.velocity = pe.velocity;
-                    e.noteOff.tuning = pe.tuning;
-                    e.noteOff.noteId = pe.noteId;
-                } else {
-                    continue;
-                }
-                inEvents->addEvent(e);
-            }
-
-            inParams->clearQueue();
-            for (int32 i = 0; i < preq.numParams; ++i) {
-                const ProcessParam& pp = prmPtr[i];
-                int32 index = 0;
-                IParamValueQueue* q = inParams->addParameterData(pp.paramId, index);
-                if (q) {
-                    int32 ptIdx = 0;
-                    q->addPoint(pp.sampleOffset, pp.valueNormalized, ptIdx);
-                }
-            }
-
-            ctx.sampleRate = helloSampleRate;
-            ctx.tempo = preq.tempo > 0 ? preq.tempo : 120.0;
-            ctx.timeSigNumerator = 4;
-            ctx.timeSigDenominator = 4;
-            ctx.projectTimeSamples = static_cast<TSamples>(preq.projectTimeSamples);
-            ctx.projectTimeMusic = preq.projectTimeMusic;
-            ctx.state = preq.contextState ? preq.contextState
-                                          : (ProcessContext::kPlaying | ProcessContext::kTempoValid |
-                                             ProcessContext::kTimeSigValid | ProcessContext::kProjectTimeMusicValid);
-
-            procData.numSamples = preq.numSamples;
-            procData.processMode = kRealtime;
-            procData.symbolicSampleSize = kSample32;
-            procData.inputEvents = inEvents;
-            procData.outputEvents = outEvents;
-            procData.inputParameterChanges = inParams;
-            procData.outputParameterChanges = outParams;
-            procData.processContext = &ctx;
-
-            for (int32 b = 0; b < procData.numOutputs; ++b) {
-                AudioBusBuffers& ob = procData.outputs[b];
-                ob.silenceFlags = 0;
-                for (int32 c = 0; c < ob.numChannels; ++c) {
-                    if (ob.channelBuffers32 && ob.channelBuffers32[c]) {
-                        std::memset(ob.channelBuffers32[c], 0, sizeof(float) * static_cast<size_t>(preq.numSamples));
-                    }
-                }
-            }
-
-            const tresult pr = proc->process(procData);
-            outEvents->clear();
-            outParams->clearQueue();
-            inParams->clearQueue();
-
-            ack.ok = 1;
-            ack.processResult = static_cast<int32>(pr);
-            ack.outSilenceFlags = (procData.numOutputs > 0 && procData.outputs) ? procData.outputs[0].silenceFlags : 0;
-            sendFrame(clientFd, MsgType::ProcessAck, &ack, sizeof(ack));
         } else if (msg == MsgType::Shutdown) {
             break;
         }
@@ -474,6 +557,7 @@ int serve(const char* pluginPath, const char* sockPath) {
 
     std::atomic<bool> done { false };
     std::thread worker([&]() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         int clientFd = ::accept(srvFd, nullptr, nullptr);
         if (clientFd >= 0) {
             handleClient(clientFd, session);

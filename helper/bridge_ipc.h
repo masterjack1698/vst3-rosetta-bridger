@@ -117,12 +117,58 @@ namespace bridge_ipc {
     // [float * numInChannels * maxSamplesPerBlock]   (input audio)
     // [float * numOutChannels * maxSamplesPerBlock]  (output audio)
     struct ShmHeader {
-        uint32_t magic;
-        int32_t maxSamplesPerBlock;
-        int32_t numInChannels;
-        int32_t numOutChannels;
-        std::atomic<uint32_t> blockCounter;
+        uint32_t magic = 0;
+        int32_t maxSamplesPerBlock = 0;
+        int32_t numInChannels = 0;
+        int32_t numOutChannels = 0;
+        std::atomic<uint32_t> blockCounter { 0 };
+
+        // Sincronizzazione real-time senza socket
+        std::atomic<uint32_t> reqSeq { 0 };
+        std::atomic<uint32_t> ackSeq { 0 };
+
+        // Metadati blocco corrente (scritti dal wrapper prima di incrementare reqSeq)
+        int32_t numSamples = 0;
+        int32_t numEvents = 0;
+        int32_t numParams = 0;
+        uint32_t contextState = 0;
+        double tempo = 120.0;
+        double projectTimeSamples = 0.0;
+        double projectTimeMusic = 0.0;
+
+        // Esito blocco (scritto dall'helper prima di aggiornare ackSeq)
+        int32_t processOk = 0;
+        int32_t processResult = -1;
+        uint64_t outSilenceFlags = 0;
+
+        // Capacità massime array in coda alla SHM
+        uint32_t maxEvents = 1024;
+        uint32_t maxParams = 8192;
     };
+    
+    inline size_t shmAudioBytes(int32_t inCh, int32_t outCh, int32_t maxSamples) {
+        const size_t totalFloats = static_cast<size_t>(std::max(0, inCh) + std::max(0, outCh)) *
+                                static_cast<size_t>(std::max(0, maxSamples));
+        return totalFloats * sizeof(float);
+    }
+
+    inline ProcessEvent* shmEventsPtr(uint8_t* base, int32_t inCh, int32_t outCh, int32_t maxSamples) {
+        return reinterpret_cast<ProcessEvent*>(base + sizeof(ShmHeader) + shmAudioBytes(inCh, outCh, maxSamples));
+    }
+
+    inline ProcessParam* shmParamsPtr(uint8_t* base, int32_t inCh, int32_t outCh, int32_t maxSamples, uint32_t maxEvents) {
+        auto* evBase = reinterpret_cast<uint8_t*>(shmEventsPtr(base, inCh, outCh, maxSamples));
+        return reinterpret_cast<ProcessParam*>(evBase + static_cast<size_t>(maxEvents) * sizeof(ProcessEvent));
+    }
+
+    inline size_t shmTotalBytes(int32_t inCh, int32_t outCh, int32_t maxSamples,
+                                uint32_t maxEvents = 1024, uint32_t maxParams = 8192) {
+        return sizeof(ShmHeader) +
+            shmAudioBytes(inCh, outCh, maxSamples) +
+            static_cast<size_t>(maxEvents) * sizeof(ProcessEvent) +
+            static_cast<size_t>(maxParams) * sizeof(ProcessParam);
+    }
+
     #pragma pack(pop)
 
     constexpr uint32_t kShmMagic = 0x56335348; // 'V3SH'
