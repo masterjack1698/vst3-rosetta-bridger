@@ -1,0 +1,4 @@
+/Users/sandro/Desktop/VST3_ARM_BRIDGER/build/CMakeFiles/bridge-helper.dir
+/Users/sandro/Desktop/VST3_ARM_BRIDGER/build/CMakeFiles/bridge-wrapper.dir
+/Users/sandro/Desktop/VST3_ARM_BRIDGER/build/CMakeFiles/edit_cache.dir
+/Users/sandro/Desktop/VST3_ARM_BRIDGER/build/CMakeFiles/rebuild_cache.dir
