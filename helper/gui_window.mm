@@ -29,6 +29,9 @@ using namespace Steinberg::Vst;
 }
 @end
 
+@interface BridgeEventObserver : NSObject
+@end
+
 namespace {
 
 void runOnMainSync(dispatch_block_t block) {
@@ -108,6 +111,7 @@ namespace bridge_gui {
 struct FloatingEditorWindow::Impl {
     NSWindow* window = nil;
     BridgeWindowDelegate* winDelegate = nil;
+    BridgeEventObserver* eventObserver = nil;
     IPlugView* plugView = nullptr;
     HelperPlugFrame* plugFrame = nullptr;
     bool canResize = false;
@@ -138,6 +142,10 @@ struct FloatingEditorWindow::Impl {
             [window close];
             window = nil;
         }
+        if (eventObserver) {
+            [[NSNotificationCenter defaultCenter] removeObserver:eventObserver];
+            eventObserver = nil;
+        }
         winDelegate = nil;
         canResize = false;
         width = 0;
@@ -156,6 +164,56 @@ struct FloatingEditorWindow::Impl {
         impl->closeInternal();
     }
 }
+
+- (BOOL)windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame {
+    return YES;
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+    NSWindow* win = [notification object];
+    [win makeFirstResponder:[win contentView]];
+    std::fprintf(stderr, "[gui] finestra: DID become key\n");
+}
+
+- (void)windowDidResignKey:(NSNotification*)notification {
+    // Diagnostica: se la finestra perde il key status, i menu popup/chiusi
+    // dal plugin possono venire chiusi dal sistema. Logghiamo per capire chi lo causa.
+    std::fprintf(stderr, "[gui] finestra: DID resign key (menu possono essere chiusi!)\n");
+}
+
+- (void)windowDidBecomeMain:(NSNotification*)notification {
+    std::fprintf(stderr, "[gui] finestra: DID become main\n");
+}
+
+- (void)windowDidResignMain:(NSNotification*)notification {
+    std::fprintf(stderr, "[gui] finestra: DID resign main\n");
+}
+
+@end
+
+
+@implementation BridgeEventObserver
+
+- (void)onMenuDidBeginTracking:(NSNotification*)note {
+    std::fprintf(stderr, "[gui] DIAGNOSTICA: NSMenu ha iniziato tracking: %s\n",
+                 [[[note object] title] UTF8String] ?: "(senza titolo)");
+}
+
+- (void)onMenuDidEndTracking:(NSNotification*)note {
+    std::fprintf(stderr, "[gui] DIAGNOSTICA: NSMenu ha TERMINATO tracking: %s\n",
+                 [[[note object] title] UTF8String] ?: "(senza titolo)");
+}
+
+- (void)onMenuWillSendAction:(NSNotification*)note {
+    NSMenuItem* item = note.userInfo[@"NSMenuItem"];
+    std::fprintf(stderr, "[gui] DIAGNOSTICA: NSMenu sta per inviare action su: %s\n",
+                 [item.title UTF8String] ?: "(senza titolo)");
+}
+
+- (void)onAppResignActive:(NSNotification*)note {
+    std::fprintf(stderr, "[gui] DIAGNOSTICA: NSApp DID resign active (potrebbe causare chiusura menu)\n");
+}
+
 @end
 
 namespace bridge_gui {
@@ -226,7 +284,11 @@ bool FloatingEditorWindow::open(IEditController* controller,
         [win setTitle:(winTitle ? winTitle : @"VST3 Editor (x86_64)")];
         [win setReleasedWhenClosed:NO];
         [win setIgnoresMouseEvents:NO];
-        [win setLevel:NSFloatingWindowLevel];
+        // NON usare NSFloatingWindowLevel: i menu popup di AppKit (NSMenu, NSPopUpButton)
+        // creano finestre di tracking a livello normale; se la finestra editor è
+        // floating sopra di esse, il sistema manda l'evento mouse-up a noi e il menu
+        // viene chiuso immediatamente dopo l'apertura.
+        [win setLevel:NSNormalWindowLevel];
         [win center];
 
         BridgeWindowDelegate* del = [[BridgeWindowDelegate alloc] init];
@@ -264,8 +326,33 @@ bool FloatingEditorWindow::open(IEditController* controller,
         impl_->width = w;
         impl_->height = h;
 
+        // Assicura che la finestra sia key e main window
         [NSApp activateIgnoringOtherApps:YES];
         [win makeKeyAndOrderFront:nil];
+
+        // Osservatore globale degli eventi: diagnostica su chi apre/chiude i menu.
+        // Se in stderr vedi "menu chiuso" subito dopo "menu aperto", il problema è
+        // a monte (plugin) e non nel nostro pump loop.
+        if (!impl_->eventObserver) {
+            impl_->eventObserver = [[BridgeEventObserver alloc] init];
+        }
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:impl_->eventObserver
+               selector:@selector(onMenuDidBeginTracking:)
+                   name:NSMenuDidBeginTrackingNotification
+                 object:nil];
+        [nc addObserver:impl_->eventObserver
+               selector:@selector(onMenuDidEndTracking:)
+                   name:NSMenuDidEndTrackingNotification
+                 object:nil];
+        [nc addObserver:impl_->eventObserver
+               selector:@selector(onMenuWillSendAction:)
+                   name:NSMenuWillSendActionNotification
+                 object:nil];
+        [nc addObserver:impl_->eventObserver
+               selector:@selector(onAppResignActive:)
+                   name:NSApplicationDidResignActiveNotification
+                 object:nil];
 
         resultState.open = true;
         resultState.width = w;
@@ -351,14 +438,34 @@ void pumpMainEventsOnce(double timeoutSec) {
     }
     [NSApplication sharedApplication];
     NSDate* until = [NSDate dateWithTimeIntervalSinceNow:std::max(0.0, timeoutSec)];
-    NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                   untilDate:until
-                                      inMode:NSDefaultRunLoopMode
-                                     dequeue:YES];
-    if (ev) {
-        [NSApp sendEvent:ev];
-        [NSApp updateWindows];
+
+    // Processa gli eventi in TUTTE le common modes (default, tracking, modal panel).
+    // Il tracking mode è essenziale per i menu popup e per il mouse tracking
+    // dei plugin custom-drawn (come MODO BASS) che gestiscono drag fuori dalla finestra.
+    static NSArray<NSString*>* modes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        modes = @[NSDefaultRunLoopMode, NSEventTrackingRunLoopMode, NSModalPanelRunLoopMode];
+    });
+
+    while ([until compare:[NSDate date]] == NSOrderedDescending) {
+        BOOL gotEvent = NO;
+        for (NSString* modeName in modes) {
+            NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                            untilDate:until
+                                               inMode:modeName
+                                              dequeue:YES];
+            if (ev) {
+                [NSApp sendEvent:ev];
+                gotEvent = YES;
+                break;
+            }
+        }
+        if (!gotEvent) {
+            break;
+        }
     }
+    [NSApp updateWindows];
 }
 
 } // namespace bridge_gui

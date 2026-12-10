@@ -567,9 +567,19 @@ int serve(const char* pluginPath, const char* sockPath) {
         CFRunLoopStop(CFRunLoopGetMain());
     });
 
+    // Loop principale: gestisce eventi AppKit in tutte le modalità (incluso tracking per menu popup)
     while (!done.load()) {
-        bridge_gui::pumpMainEventsOnce(0.05);
+        // Prima: processa eventi di tracking (menu, drag, resize)
+        // usando la modalità di tracking di NSApplication
+        bridge_gui::pumpMainEventsOnce(0.02);
+        
+        // Secondo: processa il run loop principale con timeout breve
+        // per non bloccare troppo a lungo ma mantenere reattività
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+        
+        // Terzo: processa di nuovo eventi di tracking se ce ne sono
+        // (alcuni eventi popup possono essere in coda dopo il run loop)
+        bridge_gui::pumpMainEventsOnce(0.005);
     }
 
     if (worker.joinable()) {
