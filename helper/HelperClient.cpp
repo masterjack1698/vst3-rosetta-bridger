@@ -39,7 +39,8 @@ std::atomic<uint32_t> gSeq { 0 };
 
 void clientLogf(const char* fmt, ...)
 {
-    FILE* f = std::fopen("/tmp/vst3-bridge.log", "a");
+    // File aperto una volta sola in append (vedi nota in wrapper.cpp::logf).
+    static FILE* f = std::fopen("/tmp/vst3-bridge.log", "a");
     if (!f)
         return;
     std::fprintf(f, "[pid %d] [client] ", static_cast<int>(::getpid()));
@@ -48,7 +49,7 @@ void clientLogf(const char* fmt, ...)
     std::vfprintf(f, fmt, ap);
     va_end(ap);
     std::fputc('\n', f);
-    std::fclose(f);
+    std::fflush(f);
 }
 
 void setSockTimeouts(int fd, int recvMs, int sendMs)
@@ -261,15 +262,15 @@ bool HelperClient::processBlock(ProcessData& data,
         return false;
 
     // 1) input audio dalla DAW alla shared memory
+    // Hoist del base pointer: inChannel() lo ricomputava per ogni canale.
+    float* inBase = reinterpret_cast<float*>(shmBase_ + sizeof(bridge_ipc::ShmHeader));
     for (int32_t c = 0; c < inCh_; ++c)
     {
-        float* dst = inChannel(c);
+        float* dst = inBase + static_cast<size_t>(c) * static_cast<size_t>(maxSamples_);
         const float* src = (data.numInputs > 0 && data.inputs && data.inputs[0].channelBuffers32 &&
                             c < data.inputs[0].numChannels)
                                ? data.inputs[0].channelBuffers32[c]
                                : nullptr;
-        if (!dst)
-            continue;
         if (src)
             std::memcpy(dst, src, sizeof(float) * static_cast<size_t>(data.numSamples));
         else
@@ -342,14 +343,15 @@ bool HelperClient::processBlock(ProcessData& data,
         return false;
 
     // 3) output audio dalla shared memory ai buffer della DAW
+    float* outBase = inBase + static_cast<size_t>(inCh_) * static_cast<size_t>(maxSamples_);
     for (int32_t c = 0; c < outCh_; ++c)
     {
-        const float* src = outChannel(c);
+        const float* src = outBase + static_cast<size_t>(c) * static_cast<size_t>(maxSamples_);
         float* dst = (data.numOutputs > 0 && data.outputs && data.outputs[0].channelBuffers32 &&
                       c < data.outputs[0].numChannels)
                          ? data.outputs[0].channelBuffers32[c]
                          : nullptr;
-        if (dst && src)
+        if (dst)
             std::memcpy(dst, src, sizeof(float) * static_cast<size_t>(data.numSamples));
     }
     outSilenceFlags = shdr->outSilenceFlags;
@@ -370,22 +372,6 @@ void HelperClient::breakLocked()
     }
     restartRequested_.store(true);
     cv_.notify_one();
-}
-
-float* HelperClient::inChannel(int32_t c)
-{
-    if (!shmBase_ || c < 0 || c >= inCh_)
-        return nullptr;
-    float* floats = reinterpret_cast<float*>(shmBase_ + sizeof(bridge_ipc::ShmHeader));
-    return floats + static_cast<size_t>(c) * static_cast<size_t>(maxSamples_);
-}
-
-float* HelperClient::outChannel(int32_t c)
-{
-    if (!shmBase_ || c < 0 || c >= outCh_)
-        return nullptr;
-    float* floats = reinterpret_cast<float*>(shmBase_ + sizeof(bridge_ipc::ShmHeader));
-    return floats + static_cast<size_t>(inCh_ + c) * static_cast<size_t>(maxSamples_);
 }
 
 // ---------------------------------------------------------------------------------
@@ -695,15 +681,13 @@ bool HelperClient::doHello(const Setup& s)
 
     applyPendingState(); // prima dell'attivazione, come farebbe un host
 
-    constexpr uint32_t kDefaultMaxEvents = 1024;
-    constexpr uint32_t kDefaultMaxParams = 8192;
-
     const uint32_t id = ++gSeq;
     char shmBuf[32];
     std::snprintf(shmBuf, sizeof(shmBuf), "/v3b_%d_%u", static_cast<int>(::getpid()), id);
 
     const size_t size = bridge_ipc::shmTotalBytes(inCh_, outCh_, s.maxSamples,
-                                                  kDefaultMaxEvents, kDefaultMaxParams);
+                                                  bridge_ipc::kDefaultMaxEvents,
+                                                  bridge_ipc::kDefaultMaxParams);
 
     const int shmFd = ::shm_open(shmBuf, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (shmFd < 0)
@@ -736,8 +720,8 @@ bool HelperClient::doHello(const Setup& s)
     shdr->blockCounter.store(0, std::memory_order_relaxed);
     shdr->reqSeq.store(0, std::memory_order_relaxed);
     shdr->ackSeq.store(0, std::memory_order_relaxed);
-    shdr->maxEvents = kDefaultMaxEvents;
-    shdr->maxParams = kDefaultMaxParams;
+    shdr->maxEvents = bridge_ipc::kDefaultMaxEvents;
+    shdr->maxParams = bridge_ipc::kDefaultMaxParams;
 
     bridge_ipc::HelloReq hello {};
     hello.sampleRate = s.sampleRate;

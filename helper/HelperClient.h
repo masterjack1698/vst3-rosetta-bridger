@@ -67,9 +67,6 @@ private:
     // chiamare con ioMtx_ posseduto
     void breakLocked();
 
-    float* inChannel(int32_t c);
-    float* outChannel(int32_t c);
-
     std::string helperExePath_;
     std::string originalVst3Path_;
     int32_t inCh_ = 0;

@@ -48,7 +48,10 @@ namespace {
 // ---------------------------------------------------------------------------------
 void logf(const char* fmt, ...)
 {
-    FILE* f = std::fopen("/tmp/vst3-bridge.log", "a");
+    // File aperto una volta sola in append: evita open/close a ogni riga di log.
+    // La modalità append garantisce che le scritture dei due processi (wrapper
+    // e helper) non si sovrascrivano a livello di sistema operativo.
+    static FILE* f = std::fopen("/tmp/vst3-bridge.log", "a");
     if (!f)
         return;
     std::fprintf(f, "[pid %d] ", static_cast<int>(getpid()));
@@ -57,7 +60,7 @@ void logf(const char* fmt, ...)
     std::vfprintf(f, fmt, ap);
     va_end(ap);
     std::fputc('\n', f);
-    std::fclose(f);
+    std::fflush(f); // flush esplicito: i log sono diagnostica e non vanno persi
 }
 
 void copyStr(char* dst, size_t cap, const std::string& s)
@@ -142,15 +145,14 @@ std::string resolveHelperExecutable()
 }
 
 // ---------------------------------------------------------------------------------
-// condivisione HelperClient tra BridgeComponent e BridgeController per stesso plugin
+// utilità condivise
 // ---------------------------------------------------------------------------------
-std::shared_ptr<HelperClient> getOrCreateSharedClient(const Meta& m, const std::string& helperPath)
+// Somma i canali audio dei bus del plugin. Unico punto di definizione: usato sia
+// da getOrCreateSharedClient sia dal costruttore di BridgeComponent.
+void countAudioChannels(const Meta& m, int32_t& inCh, int32_t& outCh)
 {
-    static std::mutex regMtx;
-    static std::map<std::string, std::weak_ptr<HelperClient>> registry;
-
-    int32_t inCh = 0;
-    int32_t outCh = 0;
+    inCh = 0;
+    outCh = 0;
     for (const auto& b : m.buses)
     {
         if (b.media == "audio")
@@ -161,6 +163,19 @@ std::shared_ptr<HelperClient> getOrCreateSharedClient(const Meta& m, const std::
                 outCh += b.channels;
         }
     }
+}
+
+// ---------------------------------------------------------------------------------
+// condivisione HelperClient tra BridgeComponent e BridgeController per stesso plugin
+// ---------------------------------------------------------------------------------
+std::shared_ptr<HelperClient> getOrCreateSharedClient(const Meta& m, const std::string& helperPath)
+{
+    static std::mutex regMtx;
+    static std::map<std::string, std::weak_ptr<HelperClient>> registry;
+
+    int32_t inCh = 0;
+    int32_t outCh = 0;
+    countAudioChannels(m, inCh, outCh);
 
     const std::string key = m.sourceVst3Path + "|" + helperPath;
     std::lock_guard<std::mutex> lk(regMtx);
@@ -363,16 +378,7 @@ public:
     {
         int32_t inCh = 0;
         int32_t outCh = 0;
-        for (const auto& b : meta->buses)
-        {
-            if (b.media == "audio")
-            {
-                if (b.dir == "in")
-                    inCh += b.channels;
-                else if (b.dir == "out")
-                    outCh += b.channels;
-            }
-        }
+        countAudioChannels(*meta, inCh, outCh);
         pluginInChannels = inCh;
         pluginOutChannels = outCh;
 

@@ -100,6 +100,12 @@ namespace bridge_ipc {
         int32_t height;
     };
 
+    // Capacità predefinite degli array in coda alla SHM (events, params).
+    // Unico punto di definizione: usato sia dai default di ShmHeader sia da
+    // HelperClient::doHello, per evitare desync tra client e server.
+    constexpr uint32_t kDefaultMaxEvents = 1024;
+    constexpr uint32_t kDefaultMaxParams = 8192;
+
     // Layout della memoria condivisa:
     // [ShmHeader]
     // [float * numInChannels * maxSamplesPerBlock]   (input audio)
@@ -130,8 +136,8 @@ namespace bridge_ipc {
         uint64_t outSilenceFlags = 0;
 
         // Capacità massime array in coda alla SHM
-        uint32_t maxEvents = 1024;
-        uint32_t maxParams = 8192;
+        uint32_t maxEvents = kDefaultMaxEvents;
+        uint32_t maxParams = kDefaultMaxParams;
     };
     
     inline size_t shmAudioBytes(int32_t inCh, int32_t outCh, int32_t maxSamples) {
@@ -150,7 +156,8 @@ namespace bridge_ipc {
     }
 
     inline size_t shmTotalBytes(int32_t inCh, int32_t outCh, int32_t maxSamples,
-                                uint32_t maxEvents = 1024, uint32_t maxParams = 8192) {
+                                uint32_t maxEvents = kDefaultMaxEvents,
+                                uint32_t maxParams = kDefaultMaxParams) {
         return sizeof(ShmHeader) +
             shmAudioBytes(inCh, outCh, maxSamples) +
             static_cast<size_t>(maxEvents) * sizeof(ProcessEvent) +
