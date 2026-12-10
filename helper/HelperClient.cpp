@@ -206,6 +206,7 @@ bool HelperClient::getState(std::vector<uint8_t>& outBlob)
 
 void HelperClient::shutdown()
 {
+    stopGuiRetry(); // ferma prima il retry, poi shut down del worker
     {
         std::lock_guard<std::mutex> g(cvMtx_);
         stop_.store(true);
@@ -559,7 +560,14 @@ bool HelperClient::guiOpen(int32_t preferredWidth, int32_t preferredHeight, cons
     outHeight = 0;
     outCanResize = false;
     if (!ready_.load(std::memory_order_acquire))
+    {
+        // L'helper non è ancora pronto: avvia un retry periodico.
+        startGuiRetry(preferredWidth, preferredHeight, title ? title : "");
         return false;
+    }
+
+    // La finestra si apre: ferma ogni eventuale retry in corso.
+    stopGuiRetry();
 
     std::lock_guard<std::mutex> io(ioMtx_);
     if (!ready_.load() || sockFd_ < 0)
@@ -770,6 +778,50 @@ bool HelperClient::doHello(const Setup& s)
     clientLogf("helper pronto dopo %ld ms (sr=%.1f block=%d, uscite=%d, latenza=%u)", elapsedMs(t0), s.sampleRate,
                s.maxSamples, static_cast<int>(ack.actualOutChannels), static_cast<unsigned>(ack.latencySamples));
     return true;
+}
+
+void HelperClient::startGuiRetry(int32_t w, int32_t h, const char* title)
+{
+    std::lock_guard<std::mutex> g(guiRetryMtx_);
+    if (guiRetryPending_.load())
+        return; // già in corso
+    guiRetryWidth_ = w;
+    guiRetryHeight_ = h;
+    guiRetryTitle_ = title ? title : "";
+    guiRetryPending_.store(true);
+    clientLogf("guiRetry avviato: riproverò ad aprire la finestra (%dx%d '%s') ogni 500 ms",
+               w, h, guiRetryTitle_.c_str());
+
+    // Thread di retry: prova ogni 500 ms finché non ha successo o viene fermato.
+    std::thread([this]() {
+        while (guiRetryPending_.load(std::memory_order_acquire) && !stop_.load(std::memory_order_acquire))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (!guiRetryPending_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire))
+                break;
+            if (ready_.load(std::memory_order_acquire))
+            {
+                // Helper pronto: prova ad aprire la finestra.
+                int32_t outW = 0, outH = 0;
+                bool canResize = false;
+                if (guiOpen(guiRetryWidth_, guiRetryHeight_, guiRetryTitle_.c_str(), outW, outH, canResize))
+                {
+                    clientLogf("guiRetry successo: finestra aperta (%dx%d)", outW, outH);
+                    stopGuiRetry();
+                    return;
+                }
+            }
+        }
+        clientLogf("guiRetry terminato");
+    }).detach();
+}
+
+void HelperClient::stopGuiRetry()
+{
+    if (guiRetryPending_.exchange(false))
+    {
+        clientLogf("guiRetry fermato");
+    }
 }
 
 void HelperClient::applyPendingState()

@@ -59,6 +59,8 @@ private:
     bool ensureConnection();          // fase A: avvia il figlio e si connette al socket
     bool doHello(const Setup& s);     // fase B: shm + Hello/HelloAck + stato in coda + ready_
     void applyPendingState();
+    void startGuiRetry(int32_t w, int32_t h, const char* title); // called when guiOpen fails
+    void stopGuiRetry();                                           // called when guiOpen succeeds
     bool sendStateOnSocket(int fd, const std::vector<uint8_t>& blob, int timeoutMs);
     bool recvFrameWait(int fd, bridge_ipc::FrameHeader& hdr, std::vector<uint8_t>& payload, int timeoutMs);
     void dropConnection();            // chiude il socket e termina il figlio
@@ -99,6 +101,14 @@ private:
     std::mutex stateMtx_;
     std::vector<uint8_t> pendingState_;
     bool hasPendingState_ = false;
+
+    // Retry GUI: se la DAW apre l'editor prima che l'helper sia pronto,
+    // riproviamo periodicamente finché non ha successo.
+    std::atomic<bool> guiRetryPending_ { false };
+    std::mutex guiRetryMtx_;
+    int32_t guiRetryWidth_ = 0;
+    int32_t guiRetryHeight_ = 0;
+    std::string guiRetryTitle_;
 
     // solo worker (e shutdown dopo il join)
     pid_t childPid_ = -1;

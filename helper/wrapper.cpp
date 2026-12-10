@@ -264,10 +264,14 @@ public:
                 ViewRect r(0, 0, width_, height_);
                 frame_->resizeView(this, &r);
             }
+
         }
         else
         {
-            logf("BridgeView::attached -> guiOpen non riuscita o helper non ancora pronto");
+            // guiOpen ha messo la richiesta in coda (helper non pronto).
+            // attached_ resta true: quando il worker aprirà la finestra,
+            // removed() la chiuderà solo se l'utente ha chiuso l'editor.
+            logf("BridgeView::attached -> guiOpen rinviato (helper non ancora pronto)");
         }
         return kResultOk;
     }
