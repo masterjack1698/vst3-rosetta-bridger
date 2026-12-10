@@ -1,10 +1,12 @@
-// Wrapper arm64 (versione "stub", passo 4): un finto plugin VST3 che si presenta ad Ableton con
-// la stessa identità del plugin Intel originale, letta da Contents/Resources/bridge.meta.
+// Wrapper arm64: un plugin VST3 che si presenta alla DAW con la stessa identità
+// del plugin x86_64 originale, letta da Contents/Resources/bridge.meta (relinking).
 //
-// Scopo di questo passo: verificare il RELINKING. Il wrapper
+// Il wrapper:
 //   - espone gli stessi CID, nomi, bus e parametri dell'originale;
 //   - accetta lo stato salvato nel progetto, lo conserva byte per byte e lo restituisce;
-//   - non produce audio (per ora) e non parla ancora con l'helper.
+//   - inoltra audio, eventi e parametri al processo helper x86_64 tramite shared memory
+//     (vedi HelperClient::processBlock e bridge_ipc.h);
+//   - apre la GUI reale nella finestra fluttuante gestita dall'helper.
 // Ogni evento importante finisce in /tmp/vst3-bridge.log.
 
 #include "HelperClient.h"
@@ -35,7 +37,6 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
-#include <string>
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;

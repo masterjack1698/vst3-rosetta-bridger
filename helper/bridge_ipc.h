@@ -18,16 +18,16 @@ namespace bridge_ipc {
         GetStateResp = 4,
         SetState     = 5,
         SetStateAck  = 6,
-        Process      = 7,
-        ProcessAck   = 8,
+        // 7, 8: riservati (ex protocollo Process/ProcessAck su socket, rimosso:
+        // l'audio oggi viaggia in shared memory con i contatori reqSeq/ackSeq)
         Shutdown     = 9,
         GuiOpen      = 20,
         GuiOpenAck   = 21,
         GuiClose     = 22,
         GuiCloseAck  = 23,
         GuiResize    = 24,
-        GuiResizeAck = 25,
-        Error        = 100
+        GuiResizeAck = 25
+        // 100: riservato (ex MsgType::Error, mai inviato)
     };
 
     #pragma pack(push, 1)
@@ -68,21 +68,9 @@ namespace bridge_ipc {
         double valueNormalized;
     };
 
-    struct ProcessReq {
-        int32_t numSamples;
-        int32_t numEvents;
-        int32_t numParams;
-        double projectTimeSamples;
-        double projectTimeMusic;
-        double tempo;
-        uint32_t contextState;
-    };
-
-    struct ProcessAck {
-        int32_t ok;
-        int32_t processResult;
-        uint64_t outSilenceFlags;
-    };
+    // NB: numSamples/numEvents/numParams/tempo/context e l'esito del process
+    // NON viaggiano più in struct dedicate: vivono direttamente nei campi
+    // di ShmHeader (vedi più sotto) e vengono sincronizzati con reqSeq/ackSeq.
 
     struct GuiOpenReq {
         int32_t preferredWidth;

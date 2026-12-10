@@ -95,7 +95,6 @@ private:
     uint8_t* shmBase_ = nullptr;
     size_t shmSize_ = 0;
     int32_t maxSamples_ = 0;
-    std::vector<uint8_t> txBuf_;
     std::atomic<bool> ready_ { false };
     std::atomic<bool> connected_ { false };
 
